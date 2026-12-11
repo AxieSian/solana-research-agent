@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Solana Research Agent — CoinGecko Long Tail</title>
+<link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+<header>
+  <div>
+    <h1 id="title">Solana Research Agent</h1>
+    <p id="subtitle" class="sub">Give the agent a mission. It plans tool calls against CoinGecko + Solana on-chain data, shows its trace, and writes a brief where every number is traceable.</p>
+  </div>
+  <div class="head-right">
+    <span id="mode-badge" class="badge">—</span>
+    <button id="lang-btn" type="button">繁中</button>
+  </div>
+</header>
+
+<section class="missions" id="missions">
+  <button data-mission="narrative" class="mission active" type="button">
+    <strong data-i18n="m1t">Narrative rotation brief</strong>
+    <span data-i18n="m1d">Where is attention rotating across CoinGecko categories?</span>
+  </button>
+  <button data-mission="anomaly" class="mission" type="button">
+    <strong data-i18n="m2t">Solana anomaly scan</strong>
+    <span data-i18n="m2d">Biggest movers and volume churn in the Solana ecosystem</span>
+  </button>
+  <button data-mission="pools" class="mission" type="button">
+    <strong data-i18n="m3t">New-pool risk brief</strong>
+    <span data-i18n="m3d">Scout the newest Solana pools and flag visible risks</span>
+  </button>
+  <button data-mission="token" class="mission" type="button">
+    <strong data-i18n="m4t">Token due-diligence</strong>
+    <span data-i18n="m4d">Search CoinGecko and summarise one token with evidence</span>
+  </button>
+</section>
+
+<section class="runbar">
+  <input id="query" type="text" placeholder="Token ticker or name (for due-diligence), e.g. jupiter">
+  <button id="run-btn" type="button">Run agent</button>
+</section>
+
+<main id="output" class="hidden">
+  <section class="card">
+    <h2 data-i18n="trace">Agent trace — tool calls</h2>
+    <ol id="trace"></ol>
+  </section>
+  <section class="card">
+    <h2 id="brief-title">Brief</h2>
+    <div id="brief"></div>
+    <p id="meta" class="meta"></p>
+  </section>
+  <section class="card">
+    <h2 data-i18n="evidence">Evidence — every figure traces to a tool result</h2>
+    <table>
+      <thead><tr><th data-i18n="item">Item</th><th data-i18n="metric">Metric</th>
+      <th data-i18n="value">Value</th><th data-i18n="extra">Detail</th></tr></thead>
+      <tbody id="evidence"></tbody>
+    </table>
+  </section>
+</main>
+
+<section class="card method">
+  <h2 data-i18n="how">How this agent works</h2>
+  <p id="how-text">Deterministic, rule-based tool calling — no LLM, no trading, no buy/sell advice. The server holds the CoinGecko API key (environment variable only) and executes each planned call; if a live call fails, that tool falls back to clearly labelled SAMPLE data. A lower risk score means fewer visible flags, never “safe”.</p>
+</section>
+
+<footer>
+  <span>Data provided by CoinGecko and GeckoTerminal</span>
+  <span id="disclaimer">Rule-based research agent. Not financial advice.</span>
+</footer>
+<script src="/static/app.js"></script>
+</body>
+</html>
