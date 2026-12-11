@@ -24,6 +24,8 @@ Run:  python3 server.py   ->  http://127.0.0.1:8766
 import json
 import os
 import statistics
+import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -64,21 +66,94 @@ if CG_PLAN not in ("demo", "pro"):
 CG_BASE = ("https://pro-api.coingecko.com/api/v3" if CG_PLAN == "pro"
            else "https://api.coingecko.com/api/v3")
 GT_BASE = "https://api.geckoterminal.com/api/v2"
-_cache = {}
+_cache = {}  # url -> (expires_at, payload); bounded, see fetch_json
+_failures = {}  # url -> retry_not_before epoch (429 cooldown)
+_cache_lock = threading.Lock()
+CACHE_MAX_ENTRIES = 200
+UPSTREAM_COOLDOWN = 60
+MAX_UPSTREAM_BYTES = 2_000_000
+MAX_POST_BYTES = 16_384
+
+# --- HTTP hardening (security audit 2026-12-12) ---
+CSP = ("default-src 'self'; script-src 'self'; "
+       "style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; "
+       "connect-src 'self'; font-src 'self' data:; object-src 'none'; "
+       "base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
+SECURITY_HEADERS = [
+    ("Content-Security-Policy", CSP),
+    ("X-Content-Type-Options", "nosniff"),
+    ("X-Frame-Options", "DENY"),
+    ("Referrer-Policy", "no-referrer"),
+]
+_rate = {}  # ip -> [timestamps]
+_rate_lock = threading.Lock()
+RATE_LIMIT = 20  # POST /api/run per IP per minute (each may call upstream)
+
+
+def rate_limited(ip):
+    now = time.time()
+    with _rate_lock:
+        hits = [t for t in _rate.get(ip, []) if now - t < 60]
+        hits.append(now)
+        _rate[ip] = hits
+        if len(_rate) > 10000:
+            _rate.clear()
+            _rate[ip] = hits
+        return len(hits) > RATE_LIMIT
+
+
+def log_error(context, exc):
+    print(f"[error] {context}: {type(exc).__name__}: {exc}", file=sys.stderr)
 
 
 def fetch_json(url, headers=None):
+    """Bounded cache + 429 cooldown + upstream size cap (audit A1).
+
+    Arbitrary search strings must not grow the cache without limit or
+    keep hammering a rate-limited upstream with our API key.
+    """
     now = time.time()
-    hit = _cache.get(url)
+    with _cache_lock:
+        hit = _cache.get(url)
+        cooldown_until = _failures.get(url, 0)
     if hit and hit[0] > now:
         return hit[1]
+    if cooldown_until > now:
+        raise RuntimeError("upstream_cooldown")
     req = urllib.request.Request(url, headers={
         "Accept": "application/json",
         "User-Agent": "solana-research-agent/0.1 (hackathon)",
         **(headers or {})})
-    with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
-        payload = json.loads(resp.read().decode("utf-8"))
-    _cache[url] = (now + CACHE_TTL, payload)
+    try:
+        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
+            body = resp.read(MAX_UPSTREAM_BYTES + 1)
+    except Exception as exc:
+        if getattr(exc, "code", None) == 429:
+            retry_after = None
+            hdrs = getattr(exc, "headers", None)
+            if hdrs is not None:
+                try:
+                    retry_after = float(hdrs.get("Retry-After"))
+                except (TypeError, ValueError):
+                    retry_after = None
+            cooldown = min(max(UPSTREAM_COOLDOWN, retry_after or 0), 1800)
+            with _cache_lock:
+                _failures[url] = time.time() + cooldown
+        raise
+    if len(body) > MAX_UPSTREAM_BYTES:
+        raise ValueError("upstream response too large")
+    payload = json.loads(body.decode("utf-8"))
+    with _cache_lock:
+        _cache[url] = (time.time() + CACHE_TTL, payload)
+        _failures.pop(url, None)
+        # Prune expired, then oldest, so the cache stays bounded.
+        expired = [k for k, v in _cache.items() if v[0] <= now]
+        for k in expired:
+            del _cache[k]
+        if len(_cache) > CACHE_MAX_ENTRIES:
+            for k in sorted(_cache, key=lambda k: _cache[k][0]
+                            )[: len(_cache) - CACHE_MAX_ENTRIES]:
+                del _cache[k]
     return payload
 
 
@@ -215,7 +290,7 @@ def tool_search(query):
 def tool_coin(coin_id):
     qs = urllib.parse.urlencode({"localization": "false", "tickers": "false",
         "market_data": "true", "community_data": "false", "developer_data": "false"})
-    raw = fetch_json(f"{CG_BASE}/coins/{urllib.parse.quote(coin_id)}?{qs}", cg_headers())
+    raw = fetch_json(f"{CG_BASE}/coins/{urllib.parse.quote(coin_id, safe='')}?{qs}", cg_headers())
     md = raw.get("market_data") or {}
     def usd(k):
         v = md.get(k)
@@ -251,7 +326,8 @@ def run_tool(trace, name, fn=None, sample_key=None, label=None, args=None):
     except Exception as exc:  # labelled degradation, never silent
         entry["status"] = "fallback"
         entry["source"] = "sample"
-        entry["error"] = f"{type(exc).__name__}: {exc}"[:160]
+        entry["error"] = "upstream_unavailable"  # detail goes to server log
+        log_error(f"tool {name} fell back to SAMPLE", exc)
         rows = sample().get(sample_key, []) if sample_key else []
         if sample_key == "new_pools":
             for p in rows:
@@ -376,10 +452,21 @@ def brief_token(trace, query):
         return ([f"No CoinGecko match for '{query}'. Try a ticker or full name."],
                 [f"CoinGecko 查無「{query}」，請試代號或完整名稱。"], [], [src])
     best = hits[0]
-    detail, src2 = run_tool(trace, "coingecko.coin",
-                            lambda: tool_coin(best["id"]), "coin",
-                            label=f"CoinGecko API · /coins/{best['id']}",
-                            args={"id": best["id"]})
+    if src == "sample":
+        # Search degraded: best is the fictional SampleCoin. Never send
+        # its sample id to the live API, and never present it as the
+        # token the user asked about (audit A6).
+        detail, src2 = sample().get("coin", []), "sample"
+        trace.append({"step": len(trace) + 1, "tool": "coingecko.coin",
+                      "label": "CoinGecko API · /coins/{id} (skipped: search degraded)",
+                      "args": {}, "status": "fallback", "source": "sample",
+                      "error": "upstream_unavailable",
+                      "rows": len(detail), "ms": 0})
+    else:
+        detail, src2 = run_tool(trace, "coingecko.coin",
+                                lambda: tool_coin(best["id"]), "coin",
+                                label=f"CoinGecko API · /coins/{best['id']}",
+                                args={"id": best["id"]})
     d = detail[0] if detail else {}
     evidence = [{"item": f"{d.get('symbol')} {d.get('name')}", "metric": "price",
                  "value": fmt_usd(d.get("price")), "extra": f"rank {d.get('rank') or '—'}"},
@@ -388,14 +475,19 @@ def brief_token(trace, query):
                 {"item": "24h / 7d change", "metric": "momentum",
                  "value": f"{fmt_pct(d.get('change_24h'))} / {fmt_pct(d.get('change_7d'))}",
                  "extra": ", ".join(d.get("categories") or []) or "—"}]
-    en = [f"{d.get('name')} ({d.get('symbol')}) trades at {fmt_usd(d.get('price'))}, "
+    warn_en = ([] if src == "live" and src2 == "live" else
+               ["⚠ SAMPLE DATA: live lookup unavailable — the figures below are "
+                "fictional sample data, NOT data for the token you searched."])
+    warn_zh = ([] if src == "live" and src2 == "live" else
+               ["⚠ 範例數據：即時查詢不可用——以下數字是虛構範例，不是你搜尋代幣的資料。"])
+    en = warn_en + [f"{d.get('name')} ({d.get('symbol')}) trades at {fmt_usd(d.get('price'))}, "
           f"market cap {fmt_usd(d.get('market_cap'))}, 24h {fmt_pct(d.get('change_24h'))}, "
           f"7d {fmt_pct(d.get('change_7d'))}.",
           f"Categories: {', '.join(d.get('categories') or []) or '—'}. "
           f"Platforms: {', '.join(d.get('platforms') or []) or '—'}.",
           "Due-diligence snapshot only — verify contract addresses and liquidity "
           "on-chain before any decision. Not financial advice."]
-    zh = [f"{d.get('name')}（{d.get('symbol')}）現價 {fmt_usd(d.get('price'))}，"
+    zh = warn_zh + [f"{d.get('name')}（{d.get('symbol')}）現價 {fmt_usd(d.get('price'))}，"
           f"市值 {fmt_usd(d.get('market_cap'))}，24 小時 {fmt_pct(d.get('change_24h'))}，"
           f"7 天 {fmt_pct(d.get('change_7d'))}。",
           f"類別：{', '.join(d.get('categories') or []) or '—'}。"
@@ -414,14 +506,23 @@ MISSIONS = {
 
 def run_mission(mission, query):
     trace = []
+    # Normalize so trivial variants share one cache entry (audit A1).
+    query = " ".join((query or "").lower().split())[:80]
     if mission == "token":
         en, zh, evidence, sources = brief_token(trace, query or "solana")
         title_en, title_zh = MISSIONS["token"][:2]
     else:
         title_en, title_zh, fn = MISSIONS.get(mission, MISSIONS["narrative"])
         en, zh, evidence, sources = fn(trace)
-    mode = "live" if all(s == "live" for s in sources) else \
-           "sample" if all(s == "sample" for s in sources) else "mixed"
+    # Any degraded source => whole brief labelled SAMPLE (audit A6),
+    # with an explicit notice at the top of the brief text.
+    mode = "live" if all(s == "live" for s in sources) else "sample"
+    if mode == "sample" and mission != "token":
+        en = ["⚠ SAMPLE DATA: at least one live source was unavailable, so "
+              "this brief is labelled SAMPLE overall; figures from the "
+              "failed source are fictional sample data."] + en
+        zh = ["⚠ 範例數據：至少一個即時來源不可用，整份簡報標示為 SAMPLE；"
+              "失敗來源的數字是虛構範例。"] + zh
     return {"mission": mission, "title_en": title_en, "title_zh": title_zh,
             "mode": mode, "trace": trace, "evidence": evidence,
             "brief_en": en, "brief_zh": zh,
@@ -432,23 +533,35 @@ def run_mission(mission, query):
 
 
 class Handler(BaseHTTPRequestHandler):
+    server_version = "Server"
+    sys_version = ""
+    timeout = 15  # drop slow/stalled connections (slowloris guard)
+
     def log_message(self, *args):
         pass
+
+    def client_ip(self):
+        fwd = self.headers.get("X-Forwarded-For", "")
+        return fwd.split(",")[0].strip() or self.client_address[0]
+
+    def send_security_headers(self):
+        for name, value in SECURITY_HEADERS:
+            self.send_header(name, value)
 
     def send_json(self, obj, status=200):
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_security_headers()
         self.end_headers()
         self.wfile.write(body)
 
     def do_GET(self):
         path = urllib.parse.urlparse(self.path).path
         if path == "/api/health":
-            return self.send_json({"ok": True, "key_configured": bool(CG_KEY),
-                                   "plan": CG_PLAN if CG_KEY else None,
-                                   "force_sample": FORCE_SAMPLE})
+            return self.send_json({"ok": True})
         if path in ("/", "/index.html"):
             path = "/static/index.html"
         target = (ROOT / path.lstrip("/")).resolve()
@@ -457,12 +570,17 @@ class Handler(BaseHTTPRequestHandler):
         if not target.is_file():
             return self.send_json({"error": "not found"}, 404)
         types = {".html": "text/html", ".css": "text/css", ".js": "text/javascript",
-                 ".png": "image/png", ".svg": "image/svg+xml"}
+                 ".png": "image/png", ".svg": "image/svg+xml",
+                 ".ico": "image/x-icon"}
+        if target.suffix not in types:
+            return self.send_json({"error": "not found"}, 404)
         body = target.read_bytes()
         self.send_response(200)
-        self.send_header("Content-Type", types.get(target.suffix, "application/octet-stream")
+        self.send_header("Content-Type", types[target.suffix]
                          + ("; charset=utf-8" if target.suffix in (".html", ".css", ".js") else ""))
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-cache")
+        self.send_security_headers()
         self.end_headers()
         self.wfile.write(body)
 
@@ -470,13 +588,29 @@ class Handler(BaseHTTPRequestHandler):
         path = urllib.parse.urlparse(self.path).path
         if path != "/api/run":
             return self.send_json({"error": "not found"}, 404)
+        if rate_limited(self.client_ip()):
+            return self.send_json({"error": "rate_limited"}, 429)
         try:
             length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            return self.send_json({"error": "bad request"}, 400)
+        if length < 0:
+            return self.send_json({"error": "bad request"}, 400)
+        if length > MAX_POST_BYTES:  # audit A2: never read unbounded bodies
+            self.close_connection = True
+            return self.send_json({"error": "payload too large"}, 413)
+        try:
             payload = json.loads(self.rfile.read(length) or b"{}")
         except (ValueError, json.JSONDecodeError):
             return self.send_json({"error": "bad json"}, 400)
-        mission = str(payload.get("mission") or "narrative")[:32]
-        query = str(payload.get("query") or "")[:80].strip()
+        if not isinstance(payload, dict):  # audit A3
+            return self.send_json({"error": "bad request"}, 400)
+        mission = payload.get("mission") or "narrative"
+        query = payload.get("query") or ""
+        if not isinstance(mission, str) or not isinstance(query, str):
+            return self.send_json({"error": "bad request"}, 400)
+        mission = mission[:32]
+        query = query[:80].strip()
         if mission not in MISSIONS:
             mission = "narrative"
         return self.send_json(run_mission(mission, query))
