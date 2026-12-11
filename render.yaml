@@ -1,0 +1,16 @@
+services:
+  - type: web
+    name: solana-research-agent
+    runtime: python
+    plan: free
+    buildCommand: "true"
+    startCommand: "python3 server.py"
+    envVars:
+      - key: HOST
+        value: 0.0.0.0
+      - key: COINGECKO_API_PLAN
+        value: pro
+      - key: COINGECKO_API_KEY
+        sync: false
+      - key: CACHE_TTL_SECONDS
+        value: "120"
